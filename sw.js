@@ -1,6 +1,6 @@
-// Service worker: aplikacija se otvara i bez interneta, a "Podijeli → Računi" radi iz drugih aplikacija.
-const VERZIJA = 'racuni-v3';
-const DATOTEKE = ['./', './index.html', './app.js?v=3', './style.css?v=3', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
+﻿// Service worker: aplikacija se otvara i bez interneta, a "Podijeli → Računi" radi iz drugih aplikacija.
+const VERZIJA = 'racuni-v4';
+const DATOTEKE = ['./', './index.html', './app.js?v=4', './style.css?v=4', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERZIJA).then((c) => c.addAll(DATOTEKE)).then(() => self.skipWaiting()));

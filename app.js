@@ -343,7 +343,165 @@ async function ucitajSliku(datoteka) {
   c.height = Math.round(bmp.height * k);
   c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
   if (bmp.close) bmp.close();
-  return { izvor: c, rot: 0, rez: { x: 0, y: 0, w: 1, h: 1 }, filtar: 'dokument', slicica: '' };
+  const s = { izvor: c, rot: 0, kutovi: PUNI_KUTOVI(), filtar: 'dokument', slicica: '' };
+  s.kutovi = detektirajPapir(rotiranoPlatno(s)) || PUNI_KUTOVI();
+  return s;
+}
+
+/* ---------------- prepoznavanje ruba papira ---------------- */
+
+// Kutovi su [gore-lijevo, gore-desno, dolje-desno, dolje-lijevo], u udjelima širine i visine (0..1).
+const PUNI_KUTOVI = () => [[0, 0], [1, 0], [1, 1], [0, 1]];
+
+/**
+ * Traži papir na fotografiji: papir je najveća svijetla ploha.
+ * Vraća 4 kuta ili null ako papir nije jasno odvojen od pozadine.
+ */
+function detektirajPapir(platno) {
+  const MAX = 360;
+  const k = Math.min(1, MAX / Math.max(platno.width, platno.height));
+  const w = Math.max(1, Math.round(platno.width * k)), h = Math.max(1, Math.round(platno.height * k));
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(platno, 0, 0, w, h);
+  const p = ctx.getImageData(0, 0, w, h).data;
+  const n = w * h;
+
+  // sivo + lagano zamućenje (3x3) da tekst i šum ne razbiju papir
+  const sivo0 = new Float32Array(n);
+  for (let i = 0, j = 0; j < n; i += 4, j++) sivo0[j] = (p[i] * 299 + p[i + 1] * 587 + p[i + 2] * 114) / 1000;
+  const sivo = new Uint8Array(n);
+  const hist = new Uint32Array(256);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let zbroj = 0, broj = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx;
+          if (xx < 0 || xx >= w) continue;
+          zbroj += sivo0[yy * w + xx]; broj++;
+        }
+      }
+      const g = Math.round(zbroj / broj);
+      sivo[y * w + x] = g;
+      hist[g]++;
+    }
+  }
+
+  // Otsu: prag koji najbolje dijeli svijetlo (papir) od tamnog (pozadina)
+  let ukupno = 0;
+  for (let v = 0; v < 256; v++) ukupno += v * hist[v];
+  let sumB = 0, wB = 0, najbolja = -1, prag = 128;
+  for (let v = 0; v < 256; v++) {
+    wB += hist[v];
+    if (!wB) continue;
+    const wF = n - wB;
+    if (!wF) break;
+    sumB += v * hist[v];
+    const razlika = sumB / wB - (ukupno - sumB) / wF;
+    const izmedju = wB * wF * razlika * razlika;
+    if (izmedju > najbolja) { najbolja = izmedju; prag = v; }
+  }
+
+  // najveća povezana svijetla ploha
+  const posjecen = new Uint8Array(n);
+  const stog = new Int32Array(n);
+  let najveca = 0, pocetak = -1;
+  const poplavi = (s0, oznaka) => {
+    let vrh = 0, vel = 0;
+    stog[vrh++] = s0; posjecen[s0] = oznaka;
+    while (vrh) {
+      const t = stog[--vrh];
+      vel++;
+      const x = t % w;
+      const susjedi = [x > 0 ? t - 1 : -1, x < w - 1 ? t + 1 : -1, t - w, t + w];
+      for (const s of susjedi) {
+        if (s >= 0 && s < n && posjecen[s] !== oznaka && posjecen[s] === (oznaka === 1 ? 0 : 1) && sivo[s] > prag) {
+          posjecen[s] = oznaka; stog[vrh++] = s;
+        }
+      }
+    }
+    return vel;
+  };
+  for (let s = 0; s < n; s++) {
+    if (posjecen[s] || sivo[s] <= prag) continue;
+    const vel = poplavi(s, 1);
+    if (vel > najveca) { najveca = vel; pocetak = s; }
+  }
+  const udio = najveca / n;
+  if (pocetak < 0 || udio < 0.06 || udio > 0.97) return null;
+
+  // označi samo najveću plohu (oznaka 2) i nađi njene krajnje točke
+  poplavi(pocetak, 2);
+  let tl = [0, 0, Infinity], br = [0, 0, -Infinity], tr = [0, 0, -Infinity], bl = [0, 0, Infinity];
+  let rubnih = 0;
+  for (let t = 0; t < n; t++) {
+    if (posjecen[t] !== 2) continue;
+    const x = t % w, y = (t / w) | 0;
+    if (x + y < tl[2]) tl = [x, y, x + y];
+    if (x + y > br[2]) br = [x, y, x + y];
+    if (x - y > tr[2]) tr = [x, y, x - y];
+    if (x - y < bl[2]) bl = [x, y, x - y];
+    if (x === 0 || y === 0 || x === w - 1 || y === h - 1) rubnih++;
+  }
+  // ploha koja grli velik dio ruba slike je vjerojatno svijetli stol, a ne papir
+  if (rubnih > 2 * (w + h) * 0.6) return null;
+
+  let q = [tl, tr, br, bl].map(([x, y]) => [x, y]);
+  const povrsina = Math.abs(q.reduce((s, [x, y], i) => {
+    const [x2, y2] = q[(i + 1) % 4];
+    return s + x * y2 - x2 * y;
+  }, 0)) / 2;
+  // ako četverokut slabo pokriva plohu (čudan oblik), uzmi pravokutnik oko plohe
+  if (povrsina < najveca * 0.75 || povrsina > najveca * 1.6) {
+    const xs = q.map((t) => t[0]), ys = q.map((t) => t[1]);
+    let x1 = w, y1 = h, x2 = 0, y2 = 0;
+    for (let t = 0; t < n; t++) {
+      if (posjecen[t] !== 2) continue;
+      const x = t % w, y = (t / w) | 0;
+      if (x < x1) x1 = x; if (x > x2) x2 = x; if (y < y1) y1 = y; if (y > y2) y2 = y;
+    }
+    if (!xs.length || !ys.length) return null;
+    q = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]];
+  }
+  if (povrsina > n * 0.95) return null;
+  return q.map(([x, y]) => [Math.min(1, Math.max(0, (x + 0.5) / w)), Math.min(1, Math.max(0, (y + 0.5) / h))]);
+}
+
+/** Koeficijenti preslikavanja koje točke iz `iz` (4 točke) šalje u `u` (4 točke). */
+function homografija(iz, u) {
+  const A = [], b = [];
+  for (let i = 0; i < 4; i++) {
+    const [x, y] = iz[i], [X, Y] = u[i];
+    A.push([x, y, 1, 0, 0, 0, -x * X, -y * X]); b.push(X);
+    A.push([0, 0, 0, x, y, 1, -x * Y, -y * Y]); b.push(Y);
+  }
+  for (let k = 0; k < 8; k++) {
+    let max = k;
+    for (let i = k + 1; i < 8; i++) if (Math.abs(A[i][k]) > Math.abs(A[max][k])) max = i;
+    [A[k], A[max]] = [A[max], A[k]]; [b[k], b[max]] = [b[max], b[k]];
+    for (let i = k + 1; i < 8; i++) {
+      const f = A[i][k] / A[k][k];
+      for (let j = k; j < 8; j++) A[i][j] -= f * A[k][j];
+      b[i] -= f * b[k];
+    }
+  }
+  const hh = new Array(8);
+  for (let i = 7; i >= 0; i--) {
+    let s = b[i];
+    for (let j = i + 1; j < 8; j++) s -= A[i][j] * hh[j];
+    hh[i] = s / A[i][i];
+  }
+  return hh;
+}
+
+function podaciRotiranog(s) {
+  const r = rotiranoPlatno(s);
+  if (!s._rc.podaci) s._rc.podaci = r.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, r.width, r.height);
+  return s._rc.podaci;
 }
 
 async function dodajSlike(datoteke) {
@@ -376,19 +534,52 @@ function rotiranoPlatno(s) {
   return c;
 }
 
+/** Izreže papir unutar 4 kuta i ispravi perspektivu, tako da list izgleda kao skeniran ravno odozgo. */
 function renderStranica(s, maxDim) {
   const r = rotiranoPlatno(s);
-  const sx = s.rez.x * r.width, sy = s.rez.y * r.height;
-  const sw = Math.max(1, s.rez.w * r.width), sh = Math.max(1, s.rez.h * r.height);
+  const q = s.kutovi.map(([x, y]) => [x * r.width, y * r.height]);
+  const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const sw = Math.max(1, d(q[0], q[1]), d(q[3], q[2]));
+  const sh = Math.max(1, d(q[0], q[3]), d(q[1], q[2]));
   const k = Math.min(1, maxDim / Math.max(sw, sh));
+  const w = Math.max(1, Math.round(sw * k)), h = Math.max(1, Math.round(sh * k));
   const c = document.createElement('canvas');
-  c.width = Math.max(1, Math.round(sw * k));
-  c.height = Math.max(1, Math.round(sh * k));
-  const ctx = c.getContext('2d', { willReadFrequently: s.filtar === 'dokument' });
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.fillStyle = '#fff';
-  ctx.fillRect(0, 0, c.width, c.height);
-  ctx.drawImage(r, sx, sy, sw, sh, 0, 0, c.width, c.height);
-  if (s.filtar === 'dokument') filtarDokument(ctx, c.width, c.height);
+  ctx.fillRect(0, 0, w, h);
+
+  const pravokutnik = Math.abs(q[0][1] - q[1][1]) < 1 && Math.abs(q[3][1] - q[2][1]) < 1 &&
+    Math.abs(q[0][0] - q[3][0]) < 1 && Math.abs(q[1][0] - q[2][0]) < 1;
+  if (pravokutnik) {
+    ctx.drawImage(r, q[0][0], q[0][1], q[1][0] - q[0][0], q[3][1] - q[0][1], 0, 0, w, h);
+  } else {
+    const izvor = podaciRotiranog(s);
+    const src = izvor.data, W = izvor.width, H = izvor.height;
+    const m = homografija([[0, 0], [w, 0], [w, h], [0, h]], q);
+    const izlaz = ctx.createImageData(w, h);
+    const o = izlaz.data;
+    for (let v = 0; v < h; v++) {
+      for (let u = 0; u < w; u++) {
+        const uu = u + 0.5, vv = v + 0.5;
+        const z = m[6] * uu + m[7] * vv + 1;
+        const x = (m[0] * uu + m[1] * vv + m[2]) / z - 0.5;
+        const y = (m[3] * uu + m[4] * vv + m[5]) / z - 0.5;
+        const i = (v * w + u) * 4;
+        if (x < 0 || y < 0 || x >= W - 1 || y >= H - 1) { o[i] = o[i + 1] = o[i + 2] = o[i + 3] = 255; continue; }
+        const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0;
+        const a = (y0 * W + x0) * 4, b = a + 4, cc = a + W * 4, dd = cc + 4;
+        for (let ch = 0; ch < 3; ch++) {
+          const gore = src[a + ch] + (src[b + ch] - src[a + ch]) * fx;
+          const dolje = src[cc + ch] + (src[dd + ch] - src[cc + ch]) * fx;
+          o[i + ch] = gore + (dolje - gore) * fy;
+        }
+        o[i + 3] = 255;
+      }
+    }
+    ctx.putImageData(izlaz, 0, 0);
+  }
+  if (s.filtar === 'dokument') filtarDokument(ctx, w, h);
   return c;
 }
 
@@ -488,40 +679,40 @@ function otvoriUrednik(i) {
   const ctx = platno.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-  ur = {
-    s, rot, ctx, w, h,
-    rez: { x: s.rez.x * w, y: s.rez.y * h, w: s.rez.w * w, h: s.rez.h * h },
-    vuce: null,
-  };
+  ur = { s, rot, ctx, w, h, q: s.kutovi.map(([x, y]) => [x * w, y * h]), vuce: null };
   crtajUrednik();
 }
 
 function crtajUrednik() {
-  const { ctx, rot, w, h, rez } = ur;
+  const { ctx, rot, w, h, q } = ur;
   ctx.clearRect(0, 0, w, h);
   ctx.drawImage(rot, 0, 0, w, h);
   ctx.save();
+  const put = () => {
+    ctx.moveTo(q[0][0], q[0][1]);
+    for (let i = 1; i < 4; i++) ctx.lineTo(q[i][0], q[i][1]);
+    ctx.closePath();
+  };
   ctx.fillStyle = 'rgba(0,0,0,0.55)';
   ctx.beginPath();
   ctx.rect(0, 0, w, h);
-  ctx.rect(rez.x, rez.y, rez.w, rez.h);
+  put();
   ctx.fill('evenodd');
+  ctx.strokeStyle = '#5cc0a0';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  put();
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(92,192,160,0.35)';
   ctx.strokeStyle = '#fff';
   ctx.lineWidth = 2;
-  ctx.strokeRect(rez.x, rez.y, rez.w, rez.h);
-  ctx.fillStyle = '#5cc0a0';
-  kutovi().forEach(([x, y]) => {
+  q.forEach(([x, y]) => {
     ctx.beginPath();
-    ctx.arc(x, y, 11, 0, Math.PI * 2);
+    ctx.arc(x, y, 13, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
   });
   ctx.restore();
-}
-
-function kutovi() {
-  const r = ur.rez;
-  return [[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]];
 }
 
 function pozicija(e) {
@@ -529,14 +720,26 @@ function pozicija(e) {
   return { x: e.clientX - b.left, y: e.clientY - b.top };
 }
 
+function unutarCetverokuta(q, x, y) {
+  let unutra = false;
+  for (let i = 0, j = 3; i < 4; j = i++) {
+    const [xi, yi] = q[i], [xj, yj] = q[j];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) unutra = !unutra;
+  }
+  return unutra;
+}
+
 const platnoUrednika = $('#uredi-platno');
 platnoUrednika.addEventListener('pointerdown', (e) => {
   if (!ur) return;
   const p = pozicija(e);
-  const k = kutovi().findIndex(([x, y]) => Math.hypot(x - p.x, y - p.y) < 34);
-  const r = ur.rez;
+  let k = -1, najbliza = 40;
+  ur.q.forEach(([x, y], i) => {
+    const dist = Math.hypot(x - p.x, y - p.y);
+    if (dist < najbliza) { najbliza = dist; k = i; }
+  });
   if (k >= 0) ur.vuce = { vrsta: 'kut', k };
-  else if (p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h) ur.vuce = { vrsta: 'pomak', dx: p.x - r.x, dy: p.y - r.y };
+  else if (unutarCetverokuta(ur.q, p.x, p.y)) ur.vuce = { vrsta: 'pomak', zadnja: p };
   else return;
   platnoUrednika.setPointerCapture(e.pointerId);
   e.preventDefault();
@@ -544,17 +747,14 @@ platnoUrednika.addEventListener('pointerdown', (e) => {
 platnoUrednika.addEventListener('pointermove', (e) => {
   if (!ur || !ur.vuce) return;
   const p = pozicija(e);
-  const r = ur.rez, MIN = 40;
-  const x = Math.min(Math.max(p.x, 0), ur.w), y = Math.min(Math.max(p.y, 0), ur.h);
   if (ur.vuce.vrsta === 'pomak') {
-    r.x = Math.min(Math.max(p.x - ur.vuce.dx, 0), ur.w - r.w);
-    r.y = Math.min(Math.max(p.y - ur.vuce.dy, 0), ur.h - r.h);
+    const xs = ur.q.map((t) => t[0]), ys = ur.q.map((t) => t[1]);
+    const dx = Math.min(Math.max(p.x - ur.vuce.zadnja.x, -Math.min(...xs)), ur.w - Math.max(...xs));
+    const dy = Math.min(Math.max(p.y - ur.vuce.zadnja.y, -Math.min(...ys)), ur.h - Math.max(...ys));
+    ur.q = ur.q.map(([x, y]) => [x + dx, y + dy]);
+    ur.vuce.zadnja = p;
   } else {
-    let x1 = r.x, y1 = r.y, x2 = r.x + r.w, y2 = r.y + r.h;
-    const k = ur.vuce.k;
-    if (k === 0 || k === 3) x1 = Math.min(x, x2 - MIN); else x2 = Math.max(x, x1 + MIN);
-    if (k === 0 || k === 1) y1 = Math.min(y, y2 - MIN); else y2 = Math.max(y, y1 + MIN);
-    r.x = x1; r.y = y1; r.w = x2 - x1; r.h = y2 - y1;
+    ur.q[ur.vuce.k] = [Math.min(Math.max(p.x, 0), ur.w), Math.min(Math.max(p.y, 0), ur.h)];
   }
   crtajUrednik();
 });
@@ -562,13 +762,22 @@ const pusti = () => { if (ur) ur.vuce = null; };
 platnoUrednika.addEventListener('pointerup', pusti);
 platnoUrednika.addEventListener('pointercancel', pusti);
 
-function spremiRez() {
+/** Poreda kutove (gore-lijevo, gore-desno, dolje-desno, dolje-lijevo) ako su se pri povlačenju ispremiješali. */
+function poredajKutove(q) {
+  const cx = q.reduce((s, t) => s + t[0], 0) / 4, cy = q.reduce((s, t) => s + t[1], 0) / 4;
+  const po = q.slice().sort((a, b) => Math.atan2(a[1] - cy, a[0] - cx) - Math.atan2(b[1] - cy, b[0] - cx));
+  let prvi = 0;
+  po.forEach((t, i) => { if (t[0] + t[1] < po[prvi][0] + po[prvi][1]) prvi = i; });
+  return [0, 1, 2, 3].map((i) => po[(prvi + i) % 4]);
+}
+
+function spremiKutove() {
   if (!ur) return;
-  ur.s.rez = { x: ur.rez.x / ur.w, y: ur.rez.y / ur.h, w: ur.rez.w / ur.w, h: ur.rez.h / ur.h };
+  ur.s.kutovi = poredajKutove(ur.q).map(([x, y]) => [x / ur.w, y / ur.h]);
 }
 
 function zatvoriUrednik() {
-  spremiRez();
+  spremiKutove();
   if (ur) osvjeziSlicicu(ur.s);
   ur = null;
   prikaziStranice();
@@ -578,7 +787,7 @@ $('#ur-gotovo').addEventListener('click', zatvoriUrednik);
 $('#ur-okreni').addEventListener('click', () => {
   const s = ur.s;
   s.rot = (s.rot + 90) % 360;
-  s.rez = { x: 0, y: 0, w: 1, h: 1 };
+  s.kutovi = detektirajPapir(rotiranoPlatno(s)) || PUNI_KUTOVI();
   otvoriUrednik(stanje.uredjuje);
 });
 $('#ur-filtar').addEventListener('click', () => {
@@ -586,13 +795,19 @@ $('#ur-filtar').addEventListener('click', () => {
   $('#ur-filtar').textContent = 'Filtar: ' + (ur.s.filtar === 'dokument' ? 'Dokument' : 'Original');
 });
 $('#ur-cijela').addEventListener('click', () => {
-  ur.rez = { x: 0, y: 0, w: ur.w, h: ur.h };
+  ur.q = PUNI_KUTOVI().map(([x, y]) => [x * ur.w, y * ur.h]);
+  crtajUrednik();
+});
+$('#ur-auto').addEventListener('click', () => {
+  const k = detektirajPapir(ur.rot);
+  if (!k) return poruka('Nisam pronašao rub papira. Povuci kutove ručno.', 'greska');
+  ur.q = k.map(([x, y]) => [x * ur.w, y * ur.h]);
   crtajUrednik();
 });
 function pomakni(smjer) {
   const i = stanje.uredjuje, j = i + smjer;
   if (j < 0 || j >= stanje.stranice.length) return;
-  spremiRez();
+  spremiKutove();
   [stanje.stranice[i], stanje.stranice[j]] = [stanje.stranice[j], stanje.stranice[i]];
   stanje.uredjuje = j;
   poruka('Sada je ' + (j + 1) + '. stranica.');
