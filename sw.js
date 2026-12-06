@@ -1,5 +1,5 @@
 // Service worker: aplikacija se otvara i bez interneta, a "Podijeli → Računi" radi iz drugih aplikacija.
-const VERZIJA = 'racuni-v1';
+const VERZIJA = 'racuni-v2';
 const DATOTEKE = ['./', './index.html', './app.js', './style.css', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {

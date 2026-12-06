@@ -247,7 +247,19 @@ function prikaziPocetnu(s) {
         el('div', { klasa: 'ime' }, z.naziv),
         el('div', { klasa: 'meta' }, [z.tko, z.vrsta === 'dokument' ? 'dokument' : (z.iznos !== '' && z.iznos !== null ? eur(z.iznos) : '')].filter(Boolean).join(' · '))),
       z.garancija ? el('span', { klasa: 'znacka' }, 'garancija') : el('span', { klasa: 'kvacica-mala' }, '✓')),
+    z.fileId ? el('button', { klasa: 'opasno', 'aria-label': 'Obriši ' + z.naziv, onclick: () => obrisiSpremljeno(z) }, '🗑') : null,
   )));
+}
+
+async function obrisiSpremljeno(z) {
+  if (!confirm('Obrisati "' + z.naziv + '"?\n\nPDF ide u Otpad na Driveu (može se vratiti 30 dana), a red se briše iz tablice.')) return;
+  try {
+    await api('obrisi', { fileId: z.fileId });
+    poruka('Obrisano.');
+  } catch (e) {
+    poruka(e.message, 'greska');
+  }
+  osvjeziPocetnu();
 }
 
 function prikaziKreditTraku(k) {
@@ -691,7 +703,7 @@ function obradiOdgovorAnalize(r) {
     return;
   }
   stanje.fileId = r.fileId;
-  popuniProvjeru(r.prijedlog, r.upozorenje, r.kredit);
+  popuniProvjeru(r.prijedlog, r.upozorenje, r.kredit, r.duplikati);
   prikazi('ekran-provjera');
 }
 
@@ -705,8 +717,12 @@ function postaviVrstu(vrsta) {
   azurirajNaziv();
 }
 
-function popuniProvjeru(p, upozorenje, kredit) {
+function popuniProvjeru(p, upozorenje, kredit, duplikati) {
   const upoz = [];
+  if (duplikati && duplikati.length) {
+    upoz.push('Možda je već spremljeno: ' + duplikati.map((d) => d.naziv + (d.tko ? ' (' + d.tko + ')' : '')).join(', ') +
+      '. Ako je isti račun, klikni Odbaci.');
+  }
   if (upozorenje) upoz.push(upozorenje);
   if (p && p.datumProcitan === false) upoz.push('Datum nije pronađen pa sam stavio današnji.');
   if (kredit && kredit.upozorenje) upoz.push('Kredit je pri kraju (' + usd(kredit.preostalo) + ').');
