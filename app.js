@@ -916,7 +916,9 @@ function pokreni() {
 }
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('sw.js').catch(() => { /* aplikacija radi i bez njega */ });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' })
+    .then((reg) => reg.update())
+    .catch(() => { /* aplikacija radi i bez njega */ });
 }
 
 procitajLinkZaPostavljanje();
