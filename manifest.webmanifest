@@ -21,8 +21,9 @@
     "params": {
       "title": "title",
       "text": "text",
+      "url": "url",
       "files": [
-        { "name": "files", "accept": ["application/pdf", ".pdf", "image/*"] }
+        { "name": "files", "accept": ["application/pdf", ".pdf", "image/*", "application/octet-stream", "*/*"] }
       ]
     }
   }

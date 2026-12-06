@@ -320,16 +320,32 @@ $('#ulaz-datoteke').addEventListener('change', (e) => {
   if (datoteke.length) obradiOdabrane(datoteke);
 });
 
-function obradiOdabrane(datoteke) {
-  const pdfovi = datoteke.filter((d) => d.type === 'application/pdf' || /\.pdf$/i.test(d.name));
-  const slike = datoteke.filter((d) => d.type.startsWith('image/'));
+// Neke aplikacije šalju datoteku bez pravog tipa (npr. application/octet-stream): prepoznaj je po prvim bajtovima.
+async function prepoznajVrstu(d) {
+  if (d.type === 'application/pdf' || /\.pdf$/i.test(d.name)) return 'pdf';
+  if (d.type.startsWith('image/')) return 'slika';
+  try {
+    const b = new Uint8Array(await d.slice(0, 8).arrayBuffer());
+    if (b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) return 'pdf'; // %PDF
+    if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'slika'; // JPEG
+    if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'slika'; // PNG
+    if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46) return 'slika'; // WEBP
+  } catch (e) { /* nepoznato */ }
+  return '';
+}
+
+async function obradiOdabrane(datoteke) {
+  const vrste = await Promise.all(datoteke.map(prepoznajVrstu));
+  const pdfovi = datoteke.filter((d, i) => vrste[i] === 'pdf');
+  const slike = datoteke.filter((d, i) => vrste[i] === 'slika');
   if (pdfovi.length) {
     if (pdfovi.length > 1 || slike.length) poruka('Obrađujem samo prvi PDF.');
     posaljiPdf(pdfovi[0], pdfovi[0].name);
   } else if (slike.length) {
     dodajSlike(slike);
   } else {
-    poruka('Odaberi PDF ili slike.', 'greska');
+    poruka(datoteke.length ? 'Ova datoteka nije PDF ni slika.' : 'Odaberi PDF ili slike.', 'greska');
+    if (!stanje.stranice.length) osvjeziPocetnu();
   }
 }
 
@@ -1111,14 +1127,25 @@ async function preuzmiDijeljeno() {
   const c = await caches.open('dijeljeno');
   const kljucevi = await c.keys();
   const datoteke = [];
+  let tekst = null;
   for (const k of kljucevi) {
     const r = await c.match(k);
+    if (r.headers.get('Content-Type') === 'text/x-dijeljeni-tekst') {
+      tekst = await r.text();
+      await c.delete(k);
+      continue;
+    }
     const blob = await r.blob();
     const ime = decodeURIComponent(r.headers.get('X-Ime') || 'dokument');
     datoteke.push(new File([blob], ime, { type: blob.type }));
     await c.delete(k);
   }
-  if (datoteke.length) obradiOdabrane(datoteke); else osvjeziPocetnu();
+  if (datoteke.length) return obradiOdabrane(datoteke);
+  osvjeziPocetnu();
+  if (tekst !== null) {
+    alert('Druga aplikacija je poslala samo tekst ili link, a ne PDF ili sliku:\n\n' + (tekst || '(prazno)').slice(0, 300) +
+      '\n\nU toj aplikaciji potraži opciju „Spremi/Preuzmi PDF“ ili napravi snimku zaslona pa je podijeli ili učitaj ovdje.');
+  }
 }
 
 /* ---------------- pokretanje ---------------- */

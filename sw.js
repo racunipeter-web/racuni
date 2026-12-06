@@ -1,6 +1,6 @@
-﻿// Service worker: aplikacija se otvara i bez interneta, a "Podijeli → Računi" radi iz drugih aplikacija.
-const VERZIJA = 'racuni-v4';
-const DATOTEKE = ['./', './index.html', './app.js?v=4', './style.css?v=4', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
+// Service worker: aplikacija se otvara i bez interneta, a "Podijeli → Računi" radi iz drugih aplikacija.
+const VERZIJA = 'racuni-v5';
+const DATOTEKE = ['./', './index.html', './app.js?v=5', './style.css?v=4', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERZIJA).then((c) => c.addAll(DATOTEKE)).then(() => self.skipWaiting()));
@@ -43,6 +43,11 @@ async function primiDijeljeno(zahtjev) {
   const datoteke = podaci.getAll('files').filter((d) => d && typeof d === 'object');
   const c = await caches.open('dijeljeno');
   for (const k of await c.keys()) await c.delete(k);
+  if (!datoteke.length) {
+    // Aplikacija je poslala samo tekst ili link, bez datoteke.
+    const tekst = ['title', 'text', 'url'].map((k) => String(podaci.get(k) || '').trim()).filter(Boolean).join(' ');
+    await c.put(new Request('./dijeljeno/tekst'), new Response(tekst, { headers: { 'Content-Type': 'text/x-dijeljeni-tekst' } }));
+  }
   let i = 0;
   for (const d of datoteke) {
     await c.put(new Request('./dijeljeno/' + i++), new Response(d, {
