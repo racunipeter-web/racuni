@@ -1,0 +1,909 @@
+'use strict';
+
+/* ================================================================
+ *  Računi i dokumenti — aplikacija za mobitel
+ * ================================================================ */
+
+const KLJUC_POSTAVKI = 'racuni.postavke';
+const MAX_STRANA_PX = 2000;      // dulja stranica slike u PDF-u
+const JPEG_KVALITETA = 0.8;
+const MAX_PDF_MB = 25;
+
+const ZADANE_KATEGORIJE = [
+  'Namirnice', 'Kućanstvo i higijena', 'Kuća i vrt', 'Kućanski aparati', 'Elektronika',
+  'Gorivo i auto', 'Zdravlje i ljekarna', 'Odjeća i obuća', 'Djeca', 'Restorani i kafići',
+  'Režije', 'Usluge i servisi', 'Slobodno vrijeme', 'Ugovori', 'Osiguranje',
+  'Banka i financije', 'Porez i država', 'Škola i posao', 'Garancije i upute', 'Ostalo',
+];
+
+const stanje = {
+  cfg: null,
+  ekran: null,
+  stranice: [],          // { izvor: canvas, rot, rez: {x,y,w,h} (0..1), filtar, slicica }
+  uredjuje: -1,
+  fileId: null,
+  vrsta: 'racun',
+  nazivRucno: false,
+  kategorije: ZADANE_KATEGORIJE,
+  garancijaMjeseci: 24,
+  status: null,
+};
+
+/* ---------------- pomoćne ---------------- */
+
+const $ = (s) => document.querySelector(s);
+
+function el(oznaka, svojstva, ...djeca) {
+  const e = document.createElement(oznaka);
+  Object.entries(svojstva || {}).forEach(([k, v]) => {
+    if (k === 'klasa') e.className = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  });
+  djeca.flat().forEach((d) => { if (d !== null && d !== undefined) e.append(d); });
+  return e;
+}
+
+let porukaTimer;
+function poruka(tekst, vrsta) {
+  const p = $('#poruka');
+  p.textContent = tekst;
+  p.className = 'poruka' + (vrsta === 'greska' ? ' greska' : '');
+  p.hidden = false;
+  clearTimeout(porukaTimer);
+  porukaTimer = setTimeout(() => { p.hidden = true; }, vrsta === 'greska' ? 7000 : 3500);
+}
+
+function ucitajCfg() {
+  try { return JSON.parse(localStorage.getItem(KLJUC_POSTAVKI)) || null; } catch (e) { return null; }
+}
+function spremiCfg(cfg) {
+  stanje.cfg = cfg;
+  try { localStorage.setItem(KLJUC_POSTAVKI, JSON.stringify(cfg)); } catch (e) { /* privatni prozor */ }
+}
+
+function danasISO() {
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+function dodajMjesece(iso, mjeseci) {
+  const [g, m, d] = iso.split('-').map(Number);
+  const x = new Date(g, m - 1 + mjeseci, d);
+  return x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0') + '-' + String(x.getDate()).padStart(2, '0');
+}
+const eur = (n) => new Intl.NumberFormat('hr-HR', { style: 'currency', currency: 'EUR' }).format(n);
+const usd = (n, dec = 2) => '$' + Number(n || 0).toFixed(dec);
+
+function parsirajIznos(s) {
+  let t = String(s || '').replace(/\s|€/g, '');
+  if (!t) return null;
+  if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.');
+  const n = Number(t);
+  return isNaN(n) ? null : Math.round(n * 100) / 100;
+}
+function formatIznosUnos(n) {
+  return n === null || n === undefined || n === '' ? '' : Number(n).toFixed(2).replace('.', ',');
+}
+
+function ocistiNaziv(s) {
+  return String(s || '')
+    .replace(/\.pdf$/i, '')
+    .replace(/[\\/:*?"<>|#%]/g, '')
+    .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 120);
+}
+
+/* ---------------- navigacija ---------------- */
+
+const NASLOVI = {
+  'ekran-postavljanje': 'Postavljanje',
+  'ekran-pocetna': 'Računi i dokumenti',
+  'ekran-stranice': 'Stranice',
+  'ekran-uredi': 'Uredi stranicu',
+  'ekran-rad': 'Računi i dokumenti',
+  'ekran-provjera': 'Provjeri podatke',
+  'ekran-gotovo': 'Spremljeno',
+  'ekran-postavke': 'Postavke',
+};
+
+function prikazi(id) {
+  stanje.ekran = id;
+  document.querySelectorAll('main > section').forEach((s) => { s.hidden = s.id !== id; });
+  $('#naslov').textContent = NASLOVI[id] || '';
+  const naPocetnoj = id === 'ekran-pocetna';
+  $('#natrag').hidden = naPocetnoj || id === 'ekran-rad' || id === 'ekran-postavljanje';
+  $('#otvori-postavke').hidden = !naPocetnoj;
+  if (!naPocetnoj && id !== 'ekran-postavljanje' && !(history.state && history.state.unutra)) {
+    history.pushState({ unutra: true }, '');
+  }
+  window.scrollTo(0, 0);
+}
+
+function natrag() {
+  switch (stanje.ekran) {
+    case 'ekran-uredi': zatvoriUrednik(); break;
+    case 'ekran-stranice':
+      if (!stanje.stranice.length || confirm('Odbaciti slikane stranice?')) { stanje.stranice = []; osvjeziPocetnu(); }
+      break;
+    case 'ekran-provjera':
+      poruka('Dokument čeka pod "Na čekanju".');
+      osvjeziPocetnu();
+      break;
+    case 'ekran-rad': break;
+    default: osvjeziPocetnu();
+  }
+}
+
+window.addEventListener('popstate', () => {
+  if (stanje.ekran && stanje.ekran !== 'ekran-pocetna' && stanje.ekran !== 'ekran-postavljanje') {
+    natrag();
+    if (stanje.ekran !== 'ekran-pocetna') history.pushState({ unutra: true }, '');
+  }
+});
+
+function radim(tekst) {
+  $('#rad-tekst').textContent = tekst;
+  prikazi('ekran-rad');
+}
+
+/* ---------------- veza sa skriptom ---------------- */
+
+async function api(akcija, podaci) {
+  if (!navigator.onLine) throw new Error('Nema interneta.');
+  let odgovor;
+  try {
+    // Tijelo kao običan tekst: tako preglednik ne radi CORS predzahtjev, što Google skripta ne podržava.
+    odgovor = await fetch(stanje.cfg.url, {
+      method: 'POST',
+      body: JSON.stringify(Object.assign({ akcija: akcija, token: stanje.cfg.token }, podaci || {})),
+    });
+  } catch (e) {
+    throw new Error('Nema veze sa skriptom. Provjeri internet.');
+  }
+  if (!odgovor.ok) throw new Error('Skripta je vratila grešku ' + odgovor.status + '.');
+  let json;
+  try { json = await odgovor.json(); } catch (e) { throw new Error('Skripta nije vratila ispravan odgovor. Je li objavljena za "Anyone"?'); }
+  if (json.ok === false && json.greska) throw new Error(json.greska);
+  if (json.postavke) {
+    stanje.kategorije = json.postavke.kategorije || stanje.kategorije;
+    stanje.garancijaMjeseci = json.postavke.garancijaMjeseci || stanje.garancijaMjeseci;
+  }
+  return json;
+}
+
+/* ---------------- postavljanje ---------------- */
+
+function procitajLinkZaPostavljanje() {
+  const m = /[#&]postavi=([^&]+)/.exec(location.hash);
+  if (!m) return;
+  try {
+    const json = JSON.parse(atob(m[1].replace(/-/g, '+').replace(/_/g, '/')));
+    const stari = ucitajCfg() || {};
+    spremiCfg({ url: json.u, token: json.t, ime: stari.ime || '' });
+    poruka('Mobitel je povezan sa skriptom.');
+  } catch (e) {
+    poruka('Link za postavljanje nije ispravan.', 'greska');
+  }
+  history.replaceState(null, '', location.pathname + location.search);
+}
+
+function otvoriPostavljanje() {
+  const c = stanje.cfg || {};
+  $('#post-url').value = c.url || '';
+  $('#post-token').value = c.token || '';
+  $('#post-ime').value = c.ime || '';
+  $('#tko-cip').hidden = true;
+  prikazi('ekran-postavljanje');
+  if (c.url && c.token) $('#post-ime').focus();
+}
+
+$('#post-spremi').addEventListener('click', () => {
+  const url = $('#post-url').value.trim();
+  const token = $('#post-token').value.trim();
+  const ime = $('#post-ime').value.trim();
+  if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(url)) return poruka('Adresa skripte mora počinjati s https://script.google.com/ i završavati s /exec.', 'greska');
+  if (!token) return poruka('Upiši pristupni kod.', 'greska');
+  if (!ime) return poruka('Upiši svoje ime.', 'greska');
+  spremiCfg({ url, token, ime });
+  pokreni();
+});
+
+/* ---------------- početna ---------------- */
+
+async function osvjeziPocetnu() {
+  prikazi('ekran-pocetna');
+  try {
+    const s = await api('status');
+    stanje.status = s;
+    if (stanje.ekran === 'ekran-pocetna') prikaziPocetnu(s);
+  } catch (e) {
+    $('#zadnji-popis').replaceChildren(el('li', { klasa: 'sporedno' }, e.message));
+  }
+}
+
+function prikaziPocetnu(s) {
+  prikaziKreditTraku(s.kredit);
+
+  const cekanje = s.naCekanju || [];
+  $('#cekanje-blok').hidden = cekanje.length === 0;
+  $('#cekanje-popis').replaceChildren(...cekanje.map((c) => el('li', {},
+    el('div', { klasa: 'tijelo' },
+      el('div', { klasa: 'ime' }, c.naziv),
+      el('div', { klasa: 'meta' }, (c.tko ? c.tko + ' · ' : '') + (c.razlog || 'Nije dovršeno'))),
+    el('button', { onclick: () => obradiCekanje(c.fileId) }, 'Obradi'),
+    el('button', { klasa: 'opasno', 'aria-label': 'Odbaci', onclick: () => odbaciCekanje(c.fileId) }, '✕'),
+  )));
+
+  const zadnji = s.zadnji || [];
+  if (!zadnji.length) {
+    $('#zadnji-popis').replaceChildren(el('li', { klasa: 'sporedno' }, 'Još ništa. Slikaj prvi račun.'));
+    return;
+  }
+  $('#zadnji-popis').replaceChildren(...zadnji.map((z) => el('li', {},
+    el('a', { href: z.url || '#', target: '_blank', rel: 'noopener' },
+      el('div', { klasa: 'tijelo' },
+        el('div', { klasa: 'ime' }, z.naziv),
+        el('div', { klasa: 'meta' }, [z.tko, z.vrsta === 'dokument' ? 'dokument' : (z.iznos !== '' && z.iznos !== null ? eur(z.iznos) : '')].filter(Boolean).join(' · '))),
+      z.garancija ? el('span', { klasa: 'znacka' }, 'garancija') : el('span', { klasa: 'kvacica-mala' }, '✓')),
+  )));
+}
+
+function prikaziKreditTraku(k) {
+  const t = $('#kredit-traka');
+  if (!k) { t.hidden = true; return; }
+  if (k.upozorenje) {
+    t.className = 'obavijest upozorenje';
+    const dijelovi = [];
+    if (k.danaDo !== null) dijelovi.push('≈ ' + k.danaDo + ' dana');
+    if (k.racunaDo !== null) dijelovi.push('≈ ' + k.racunaDo + ' računa');
+    t.textContent = 'Kredit pri kraju: preostalo ' + usd(k.preostalo) + (dijelovi.length ? ' (' + dijelovi.join(', ') + ')' : '') +
+      '. Nadoplati na console.anthropic.com pa upiši uplatu u Postavkama.';
+    t.hidden = false;
+  } else if (k.nepoznato) {
+    t.className = 'obavijest';
+    t.textContent = 'Upiši koliko si uplatio kredita (Postavke → Dodaj uplatu) da bih mogao pratiti potrošnju.';
+    t.hidden = false;
+  } else {
+    t.hidden = true;
+  }
+}
+
+async function obradiCekanje(fileId) {
+  radim('Čitam dokument…');
+  try {
+    const r = await api('analizirajPostojeci', { fileId, tko: stanje.cfg.ime });
+    obradiOdgovorAnalize(r);
+  } catch (e) {
+    poruka(e.message, 'greska');
+    osvjeziPocetnu();
+  }
+}
+
+async function odbaciCekanje(fileId) {
+  if (!confirm('Odbaciti ovaj dokument? PDF ide u Otpad na Driveu.')) return;
+  try {
+    await api('odbaci', { fileId });
+    poruka('Odbačeno.');
+  } catch (e) {
+    poruka(e.message, 'greska');
+  }
+  osvjeziPocetnu();
+}
+
+$('#gumb-slikaj').addEventListener('click', () => $('#ulaz-kamera').click());
+$('#gumb-ucitaj').addEventListener('click', () => $('#ulaz-datoteke').click());
+$('#otvori-postavke').addEventListener('click', otvoriPostavke);
+$('#natrag').addEventListener('click', () => history.back());
+
+$('#ulaz-kamera').addEventListener('change', (e) => {
+  const datoteke = Array.from(e.target.files || []);
+  e.target.value = '';
+  if (datoteke.length) dodajSlike(datoteke);
+});
+$('#ulaz-datoteke').addEventListener('change', (e) => {
+  const datoteke = Array.from(e.target.files || []);
+  e.target.value = '';
+  if (datoteke.length) obradiOdabrane(datoteke);
+});
+
+function obradiOdabrane(datoteke) {
+  const pdfovi = datoteke.filter((d) => d.type === 'application/pdf' || /\.pdf$/i.test(d.name));
+  const slike = datoteke.filter((d) => d.type.startsWith('image/'));
+  if (pdfovi.length) {
+    if (pdfovi.length > 1 || slike.length) poruka('Obrađujem samo prvi PDF.');
+    posaljiPdf(pdfovi[0], pdfovi[0].name);
+  } else if (slike.length) {
+    dodajSlike(slike);
+  } else {
+    poruka('Odaberi PDF ili slike.', 'greska');
+  }
+}
+
+/* ---------------- slike i stranice ---------------- */
+
+async function ucitajSliku(datoteka) {
+  const bmp = await createImageBitmap(datoteka, { imageOrientation: 'from-image' });
+  const k = Math.min(1, MAX_STRANA_PX / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * k);
+  c.height = Math.round(bmp.height * k);
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  if (bmp.close) bmp.close();
+  return { izvor: c, rot: 0, rez: { x: 0, y: 0, w: 1, h: 1 }, filtar: 'dokument', slicica: '' };
+}
+
+async function dodajSlike(datoteke) {
+  radim('Učitavam sliku…');
+  for (const d of datoteke) {
+    try {
+      const s = await ucitajSliku(d);
+      osvjeziSlicicu(s);
+      stanje.stranice.push(s);
+    } catch (e) {
+      poruka('Ne mogu otvoriti sliku ' + d.name + '.', 'greska');
+    }
+  }
+  if (!stanje.stranice.length) return osvjeziPocetnu();
+  prikaziStranice();
+}
+
+function rotiranoPlatno(s) {
+  if (s._rc && s._rc.rot === s.rot) return s._rc.platno;
+  const iz = s.izvor;
+  const okomito = s.rot === 90 || s.rot === 270;
+  const c = document.createElement('canvas');
+  c.width = okomito ? iz.height : iz.width;
+  c.height = okomito ? iz.width : iz.height;
+  const x = c.getContext('2d');
+  x.translate(c.width / 2, c.height / 2);
+  x.rotate(s.rot * Math.PI / 180);
+  x.drawImage(iz, -iz.width / 2, -iz.height / 2);
+  s._rc = { rot: s.rot, platno: c };
+  return c;
+}
+
+function renderStranica(s, maxDim) {
+  const r = rotiranoPlatno(s);
+  const sx = s.rez.x * r.width, sy = s.rez.y * r.height;
+  const sw = Math.max(1, s.rez.w * r.width), sh = Math.max(1, s.rez.h * r.height);
+  const k = Math.min(1, maxDim / Math.max(sw, sh));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(sw * k));
+  c.height = Math.max(1, Math.round(sh * k));
+  const ctx = c.getContext('2d', { willReadFrequently: s.filtar === 'dokument' });
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(r, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  if (s.filtar === 'dokument') filtarDokument(ctx, c.width, c.height);
+  return c;
+}
+
+/** Sivi tonovi + rastezanje kontrasta: papir postane bijel, tekst taman. */
+function filtarDokument(ctx, w, h) {
+  const slika = ctx.getImageData(0, 0, w, h);
+  const p = slika.data;
+  const n = w * h;
+  const sivo = new Uint8ClampedArray(n);
+  const hist = new Uint32Array(256);
+  for (let i = 0, j = 0; j < n; i += 4, j++) {
+    const g = (p[i] * 299 + p[i + 1] * 587 + p[i + 2] * 114) / 1000;
+    sivo[j] = g;
+    hist[sivo[j]]++;
+  }
+  const percentil = (udio) => {
+    const cilj = n * udio;
+    let zbroj = 0;
+    for (let v = 0; v < 256; v++) { zbroj += hist[v]; if (zbroj >= cilj) return v; }
+    return 255;
+  };
+  const lo = percentil(0.01);
+  const hi = Math.max(lo + 30, Math.min(255, percentil(0.9) - 5));
+  const tablica = new Uint8ClampedArray(256);
+  for (let v = 0; v < 256; v++) {
+    const t = Math.min(1, Math.max(0, (v - lo) / (hi - lo)));
+    tablica[v] = Math.round(Math.pow(t, 1.25) * 255);
+  }
+  for (let i = 0, j = 0; j < n; i += 4, j++) {
+    const v = tablica[sivo[j]];
+    p[i] = p[i + 1] = p[i + 2] = v;
+  }
+  ctx.putImageData(slika, 0, 0);
+}
+
+function osvjeziSlicicu(s) {
+  s.slicica = renderStranica(s, 360).toDataURL('image/jpeg', 0.7);
+}
+
+function prikaziStranice() {
+  const n = stanje.stranice.length;
+  $('#stranice-mreza').replaceChildren(...stanje.stranice.map((s, i) =>
+    el('button', { 'aria-label': 'Stranica ' + (i + 1), onclick: () => otvoriUrednik(i) },
+      el('img', { src: s.slicica, alt: '' }),
+      el('span', { klasa: 'broj' }, String(i + 1)))));
+  $('#str-gotovo').textContent = 'Gotovo, napravi PDF (' + n + (n === 1 ? ' stranica)' : n < 5 ? ' stranice)' : ' stranica)');
+  prikazi('ekran-stranice');
+}
+
+$('#str-slikaj').addEventListener('click', () => $('#ulaz-kamera').click());
+$('#str-galerija').addEventListener('click', () => $('#ulaz-datoteke').click());
+$('#str-odustani').addEventListener('click', () => {
+  if (confirm('Odbaciti slikane stranice?')) { stanje.stranice = []; osvjeziPocetnu(); }
+});
+$('#str-gotovo').addEventListener('click', zavrsiStranice);
+
+async function zavrsiStranice() {
+  if (!stanje.stranice.length) return;
+  radim('Radim PDF…');
+  await new Promise((r) => setTimeout(r, 30)); // da se ekran stigne iscrtati
+  try {
+    const jpegovi = [];
+    for (const s of stanje.stranice) {
+      const c = renderStranica(s, MAX_STRANA_PX);
+      jpegovi.push({ bajtovi: await platnoUJpeg(c, JPEG_KVALITETA), w: c.width, h: c.height });
+    }
+    const pdf = napraviPdf(jpegovi);
+    await posaljiPdf(pdf, '');
+  } catch (e) {
+    poruka('Nisam uspio napraviti PDF: ' + e.message, 'greska');
+    prikaziStranice();
+  }
+}
+
+/* ---------------- uređivanje stranice ---------------- */
+
+let ur = null;
+
+function otvoriUrednik(i) {
+  stanje.uredjuje = i;
+  const s = stanje.stranice[i];
+  prikazi('ekran-uredi');
+  $('#ur-filtar').textContent = 'Filtar: ' + (s.filtar === 'dokument' ? 'Dokument' : 'Original');
+
+  const rot = rotiranoPlatno(s);
+  const okvir = $('.platno-okvir');
+  const maxW = okvir.clientWidth || 320;
+  const maxH = Math.max(240, window.innerHeight * 0.55);
+  const skala = Math.min(maxW / rot.width, maxH / rot.height);
+  const w = Math.round(rot.width * skala), h = Math.round(rot.height * skala);
+  const dpr = window.devicePixelRatio || 1;
+  const platno = $('#uredi-platno');
+  platno.width = Math.round(w * dpr);
+  platno.height = Math.round(h * dpr);
+  platno.style.width = w + 'px';
+  platno.style.height = h + 'px';
+  const ctx = platno.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  ur = {
+    s, rot, ctx, w, h,
+    rez: { x: s.rez.x * w, y: s.rez.y * h, w: s.rez.w * w, h: s.rez.h * h },
+    vuce: null,
+  };
+  crtajUrednik();
+}
+
+function crtajUrednik() {
+  const { ctx, rot, w, h, rez } = ur;
+  ctx.clearRect(0, 0, w, h);
+  ctx.drawImage(rot, 0, 0, w, h);
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.beginPath();
+  ctx.rect(0, 0, w, h);
+  ctx.rect(rez.x, rez.y, rez.w, rez.h);
+  ctx.fill('evenodd');
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(rez.x, rez.y, rez.w, rez.h);
+  ctx.fillStyle = '#5cc0a0';
+  kutovi().forEach(([x, y]) => {
+    ctx.beginPath();
+    ctx.arc(x, y, 11, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  });
+  ctx.restore();
+}
+
+function kutovi() {
+  const r = ur.rez;
+  return [[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]];
+}
+
+function pozicija(e) {
+  const b = $('#uredi-platno').getBoundingClientRect();
+  return { x: e.clientX - b.left, y: e.clientY - b.top };
+}
+
+const platnoUrednika = $('#uredi-platno');
+platnoUrednika.addEventListener('pointerdown', (e) => {
+  if (!ur) return;
+  const p = pozicija(e);
+  const k = kutovi().findIndex(([x, y]) => Math.hypot(x - p.x, y - p.y) < 34);
+  const r = ur.rez;
+  if (k >= 0) ur.vuce = { vrsta: 'kut', k };
+  else if (p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h) ur.vuce = { vrsta: 'pomak', dx: p.x - r.x, dy: p.y - r.y };
+  else return;
+  platnoUrednika.setPointerCapture(e.pointerId);
+  e.preventDefault();
+});
+platnoUrednika.addEventListener('pointermove', (e) => {
+  if (!ur || !ur.vuce) return;
+  const p = pozicija(e);
+  const r = ur.rez, MIN = 40;
+  const x = Math.min(Math.max(p.x, 0), ur.w), y = Math.min(Math.max(p.y, 0), ur.h);
+  if (ur.vuce.vrsta === 'pomak') {
+    r.x = Math.min(Math.max(p.x - ur.vuce.dx, 0), ur.w - r.w);
+    r.y = Math.min(Math.max(p.y - ur.vuce.dy, 0), ur.h - r.h);
+  } else {
+    let x1 = r.x, y1 = r.y, x2 = r.x + r.w, y2 = r.y + r.h;
+    const k = ur.vuce.k;
+    if (k === 0 || k === 3) x1 = Math.min(x, x2 - MIN); else x2 = Math.max(x, x1 + MIN);
+    if (k === 0 || k === 1) y1 = Math.min(y, y2 - MIN); else y2 = Math.max(y, y1 + MIN);
+    r.x = x1; r.y = y1; r.w = x2 - x1; r.h = y2 - y1;
+  }
+  crtajUrednik();
+});
+const pusti = () => { if (ur) ur.vuce = null; };
+platnoUrednika.addEventListener('pointerup', pusti);
+platnoUrednika.addEventListener('pointercancel', pusti);
+
+function spremiRez() {
+  if (!ur) return;
+  ur.s.rez = { x: ur.rez.x / ur.w, y: ur.rez.y / ur.h, w: ur.rez.w / ur.w, h: ur.rez.h / ur.h };
+}
+
+function zatvoriUrednik() {
+  spremiRez();
+  if (ur) osvjeziSlicicu(ur.s);
+  ur = null;
+  prikaziStranice();
+}
+
+$('#ur-gotovo').addEventListener('click', zatvoriUrednik);
+$('#ur-okreni').addEventListener('click', () => {
+  const s = ur.s;
+  s.rot = (s.rot + 90) % 360;
+  s.rez = { x: 0, y: 0, w: 1, h: 1 };
+  otvoriUrednik(stanje.uredjuje);
+});
+$('#ur-filtar').addEventListener('click', () => {
+  ur.s.filtar = ur.s.filtar === 'dokument' ? 'original' : 'dokument';
+  $('#ur-filtar').textContent = 'Filtar: ' + (ur.s.filtar === 'dokument' ? 'Dokument' : 'Original');
+});
+$('#ur-cijela').addEventListener('click', () => {
+  ur.rez = { x: 0, y: 0, w: ur.w, h: ur.h };
+  crtajUrednik();
+});
+function pomakni(smjer) {
+  const i = stanje.uredjuje, j = i + smjer;
+  if (j < 0 || j >= stanje.stranice.length) return;
+  spremiRez();
+  [stanje.stranice[i], stanje.stranice[j]] = [stanje.stranice[j], stanje.stranice[i]];
+  stanje.uredjuje = j;
+  poruka('Sada je ' + (j + 1) + '. stranica.');
+}
+$('#ur-lijevo').addEventListener('click', () => pomakni(-1));
+$('#ur-desno').addEventListener('click', () => pomakni(1));
+$('#ur-obrisi').addEventListener('click', () => {
+  if (!confirm('Obrisati ovu stranicu?')) return;
+  stanje.stranice.splice(stanje.uredjuje, 1);
+  ur = null;
+  if (stanje.stranice.length) prikaziStranice(); else osvjeziPocetnu();
+});
+
+/* ---------------- PDF ---------------- */
+
+function platnoUJpeg(platno, kvaliteta) {
+  return new Promise((res, rej) => {
+    platno.toBlob(async (b) => {
+      if (!b) return rej(new Error('JPEG nije uspio'));
+      res(new Uint8Array(await b.arrayBuffer()));
+    }, 'image/jpeg', kvaliteta);
+  });
+}
+
+/** Složi PDF u kojem je svaka stranica jedna JPEG slika (širina A4, visina po omjeru slike). */
+function napraviPdf(stranice) {
+  const enc = new TextEncoder();
+  const dijelovi = [];
+  const offseti = [];
+  let duljina = 0;
+  const dodaj = (d) => {
+    const b = typeof d === 'string' ? enc.encode(d) : d;
+    dijelovi.push(b);
+    duljina += b.length;
+  };
+  const objekt = (broj, tijelo) => {
+    offseti[broj] = duljina;
+    dodaj(broj + ' 0 obj\n');
+    tijelo();
+    dodaj('\nendobj\n');
+  };
+
+  dodaj('%PDF-1.4\n');
+  dodaj(new Uint8Array([0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
+
+  const n = stranice.length;
+  const kids = stranice.map((_, i) => (3 + i * 3) + ' 0 R').join(' ');
+  objekt(1, () => dodaj('<< /Type /Catalog /Pages 2 0 R >>'));
+  objekt(2, () => dodaj('<< /Type /Pages /Kids [' + kids + '] /Count ' + n + ' >>'));
+
+  stranice.forEach((s, i) => {
+    const str = 3 + i * 3, slika = str + 1, sadrzaj = str + 2;
+    const W = 595.28;
+    const H = Math.round(W * s.h / s.w * 100) / 100;
+    objekt(str, () => dodaj('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + W + ' ' + H + '] ' +
+      '/Resources << /XObject << /Im' + i + ' ' + slika + ' 0 R >> >> /Contents ' + sadrzaj + ' 0 R >>'));
+    objekt(slika, () => {
+      dodaj('<< /Type /XObject /Subtype /Image /Width ' + s.w + ' /Height ' + s.h +
+        ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + s.bajtovi.length + ' >>\nstream\n');
+      dodaj(s.bajtovi);
+      dodaj('\nendstream');
+    });
+    const tok = 'q ' + W + ' 0 0 ' + H + ' 0 0 cm /Im' + i + ' Do Q';
+    objekt(sadrzaj, () => dodaj('<< /Length ' + tok.length + ' >>\nstream\n' + tok + '\nendstream'));
+  });
+
+  const ukupnoObjekata = 2 + n * 3;
+  const xref = duljina;
+  dodaj('xref\n0 ' + (ukupnoObjekata + 1) + '\n0000000000 65535 f \n');
+  for (let k = 1; k <= ukupnoObjekata; k++) dodaj(String(offseti[k]).padStart(10, '0') + ' 00000 n \n');
+  dodaj('trailer\n<< /Size ' + (ukupnoObjekata + 1) + ' /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF\n');
+
+  return new Blob(dijelovi, { type: 'application/pdf' });
+}
+
+function blobUBase64(blob) {
+  return new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res(String(r.result).split(',')[1]);
+    r.onerror = () => rej(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+
+/* ---------------- slanje i čitanje ---------------- */
+
+async function posaljiPdf(blob, izvorniNaziv) {
+  if (blob.size > MAX_PDF_MB * 1024 * 1024) {
+    poruka('PDF je veći od ' + MAX_PDF_MB + ' MB.', 'greska');
+    return stanje.stranice.length ? prikaziStranice() : osvjeziPocetnu();
+  }
+  radim('Šaljem i čitam dokument…');
+  try {
+    const pdfBase64 = await blobUBase64(blob);
+    const r = await api('analiziraj', { pdfBase64, tko: stanje.cfg.ime, izvorniNaziv: izvorniNaziv || '' });
+    stanje.stranice = [];
+    obradiOdgovorAnalize(r);
+  } catch (e) {
+    poruka('Slanje nije uspjelo: ' + e.message, 'greska');
+    if (stanje.stranice.length) prikaziStranice(); else osvjeziPocetnu();
+  }
+}
+
+function obradiOdgovorAnalize(r) {
+  if (r.naCekanju) {
+    poruka(r.poruka || 'Dokument čeka.', 'greska');
+    osvjeziPocetnu();
+    return;
+  }
+  stanje.fileId = r.fileId;
+  popuniProvjeru(r.prijedlog, r.upozorenje, r.kredit);
+  prikazi('ekran-provjera');
+}
+
+/* ---------------- provjera ---------------- */
+
+function postaviVrstu(vrsta) {
+  stanje.vrsta = vrsta;
+  document.querySelectorAll('.segment button').forEach((b) => b.classList.toggle('odabran', b.dataset.vrsta === vrsta));
+  document.querySelectorAll('#ekran-provjera .samo-racun').forEach((e) => { e.hidden = vrsta !== 'racun'; });
+  $('#prov-naslov-oznaka').textContent = vrsta === 'racun' ? 'Dio naziva (Razno ili glavna stavka)' : 'Naslov dokumenta';
+  azurirajNaziv();
+}
+
+function popuniProvjeru(p, upozorenje, kredit) {
+  const upoz = [];
+  if (upozorenje) upoz.push(upozorenje);
+  if (p && p.datumProcitan === false) upoz.push('Datum nije pronađen pa sam stavio današnji.');
+  if (kredit && kredit.upozorenje) upoz.push('Kredit je pri kraju (' + usd(kredit.preostalo) + ').');
+  $('#prov-upozorenje').textContent = upoz.join(' ');
+  $('#prov-upozorenje').hidden = upoz.length === 0;
+
+  const sel = $('#prov-kategorija');
+  sel.replaceChildren(...stanje.kategorije.map((k) => el('option', { value: k }, k)));
+  sel.value = stanje.kategorije.includes(p.kategorija) ? p.kategorija : 'Ostalo';
+
+  $('#prov-datum').value = p.datum || danasISO();
+  $('#prov-iznos').value = formatIznosUnos(p.ukupno);
+  $('#prov-trgovac').value = p.trgovac || '';
+  $('#prov-naslov').value = p.naslov || '';
+  $('#prov-opis').value = p.opis || '';
+  $('#prov-garancija').checked = !!p.garancija;
+  $('#prov-garancija-do').value = p.garancijaDo || '';
+  $('#prov-garancija-do-okvir').hidden = !p.garancija;
+
+  const stavke = p.stavke || [];
+  $('#prov-stavke-okvir').hidden = stavke.length === 0 || p.vrsta !== 'racun';
+  $('#prov-stavke').replaceChildren(...stavke.map((s) =>
+    el('li', {}, el('span', {}, s.naziv), el('span', {}, s.cijena === null || s.cijena === undefined ? '' : eur(s.cijena)))));
+
+  stanje.nazivRucno = false;
+  postaviVrstu(p.vrsta === 'dokument' ? 'dokument' : 'racun');
+}
+
+function sloziNaziv() {
+  const datum = ($('#prov-datum').value || danasISO()).replace(/-/g, '');
+  const dijelovi = [datum];
+  if (stanje.vrsta === 'racun') {
+    const trgovac = $('#prov-trgovac').value.replace(/\s+/g, '');
+    if (trgovac) dijelovi.push(trgovac);
+    dijelovi.push($('#prov-naslov').value.trim() || 'Razno');
+  } else {
+    dijelovi.push($('#prov-naslov').value.trim() || 'Dokument');
+  }
+  return ocistiNaziv(dijelovi.join('_'));
+}
+
+function azurirajNaziv() {
+  if (!stanje.nazivRucno) $('#prov-naziv').value = sloziNaziv();
+}
+
+document.querySelectorAll('.segment button').forEach((b) => b.addEventListener('click', () => postaviVrstu(b.dataset.vrsta)));
+['#prov-datum', '#prov-trgovac', '#prov-naslov'].forEach((s) => $(s).addEventListener('input', azurirajNaziv));
+$('#prov-naziv').addEventListener('input', () => { stanje.nazivRucno = true; });
+$('#prov-garancija').addEventListener('change', (e) => {
+  $('#prov-garancija-do-okvir').hidden = !e.target.checked;
+  if (e.target.checked && !$('#prov-garancija-do').value) {
+    $('#prov-garancija-do').value = dodajMjesece($('#prov-datum').value || danasISO(), stanje.garancijaMjeseci);
+  }
+});
+
+$('#prov-spremi').addEventListener('click', async () => {
+  const naziv = ocistiNaziv($('#prov-naziv').value);
+  if (!naziv) return poruka('Upiši naziv datoteke.', 'greska');
+  if (!$('#prov-datum').value) return poruka('Upiši datum.', 'greska');
+  const iznosTekst = $('#prov-iznos').value.trim();
+  const ukupno = parsirajIznos(iznosTekst);
+  if (stanje.vrsta === 'racun' && iznosTekst && ukupno === null) return poruka('Iznos nije ispravan broj.', 'greska');
+
+  const podaci = {
+    vrsta: stanje.vrsta,
+    naziv,
+    datum: $('#prov-datum').value,
+    trgovac: stanje.vrsta === 'racun' ? $('#prov-trgovac').value.trim() : '',
+    naslov: $('#prov-naslov').value.trim(),
+    ukupno: stanje.vrsta === 'racun' ? ukupno : null,
+    kategorija: $('#prov-kategorija').value,
+    opis: $('#prov-opis').value.trim(),
+    garancija: stanje.vrsta === 'racun' && $('#prov-garancija').checked,
+    garancijaDo: $('#prov-garancija').checked ? $('#prov-garancija-do').value : '',
+  };
+
+  radim('Spremam na Drive…');
+  try {
+    const r = await api('spremi', { fileId: stanje.fileId, tko: stanje.cfg.ime, podaci });
+    stanje.fileId = null;
+    $('#gotovo-putanja').textContent = r.putanja;
+    $('#gotovo-naziv').textContent = r.naziv;
+    $('#gotovo-otvori').href = r.url;
+    prikazi('ekran-gotovo');
+  } catch (e) {
+    poruka('Spremanje nije uspjelo: ' + e.message, 'greska');
+    prikazi('ekran-provjera');
+  }
+});
+
+$('#prov-kasnije').addEventListener('click', () => {
+  poruka('Dokument čeka pod "Na čekanju".');
+  osvjeziPocetnu();
+});
+$('#prov-odbaci').addEventListener('click', async () => {
+  if (!confirm('Odbaciti ovaj dokument? PDF ide u Otpad na Driveu.')) return;
+  try { await api('odbaci', { fileId: stanje.fileId }); } catch (e) { poruka(e.message, 'greska'); }
+  stanje.fileId = null;
+  osvjeziPocetnu();
+});
+
+$('#gotovo-slikaj').addEventListener('click', () => { osvjeziPocetnu(); $('#ulaz-kamera').click(); });
+$('#gotovo-pocetna').addEventListener('click', osvjeziPocetnu);
+
+/* ---------------- postavke ---------------- */
+
+async function otvoriPostavke() {
+  $('#postavke-ime').value = stanje.cfg.ime || '';
+  prikaziKreditBrojke(stanje.status && stanje.status.kredit);
+  prikazi('ekran-postavke');
+  try {
+    const s = await api('status');
+    stanje.status = s;
+    prikaziKreditBrojke(s.kredit);
+  } catch (e) {
+    poruka(e.message, 'greska');
+  }
+}
+
+function prikaziKreditBrojke(k) {
+  const dl = $('#kredit-brojke');
+  if (!k) { dl.replaceChildren(el('dt', {}, 'Učitavam…')); return; }
+  const red = (a, b) => [el('dt', {}, a), el('dd', {}, b)];
+  const procjena = [];
+  if (k.danaDo !== null) procjena.push('≈ ' + k.danaDo + ' dana');
+  if (k.racunaDo !== null) procjena.push('≈ ' + k.racunaDo + ' računa');
+  dl.replaceChildren(
+    ...red('Uplaćeno', usd(k.uplaceno)),
+    ...red('Potrošeno', usd(k.potroseno, 4)),
+    ...red('Preostalo', usd(k.preostalo)),
+    ...red('Ovaj mjesec', usd(k.ovajMjesec, 4)),
+    ...red('Prosjek po dokumentu', k.poDokumentu ? usd(k.poDokumentu, 4) : '–'),
+    ...red('Dovoljno za', k.nepoznato ? 'upiši uplatu' : (procjena.join(', ') || '–')),
+  );
+}
+
+$('#uplata-dodaj').addEventListener('click', async () => {
+  const iznos = parsirajIznos($('#uplata-iznos').value);
+  if (!(iznos > 0)) return poruka('Upiši iznos uplate, npr. 5.', 'greska');
+  try {
+    const r = await api('dodajUplatu', { iznos, tko: stanje.cfg.ime });
+    $('#uplata-iznos').value = '';
+    prikaziKreditBrojke(r.kredit);
+    if (stanje.status) stanje.status.kredit = r.kredit;
+    poruka('Uplata dodana.');
+  } catch (e) {
+    poruka(e.message, 'greska');
+  }
+});
+
+$('#postavke-ime-spremi').addEventListener('click', () => {
+  const ime = $('#postavke-ime').value.trim();
+  if (!ime) return poruka('Upiši ime.', 'greska');
+  spremiCfg(Object.assign({}, stanje.cfg, { ime }));
+  $('#tko-cip').textContent = ime;
+  poruka('Spremljeno.');
+});
+
+$('#postavke-odspoji').addEventListener('click', () => {
+  if (!confirm('Odspojiti ovaj mobitel? Trebat ćeš ponovno otvoriti link za postavljanje.')) return;
+  try { localStorage.removeItem(KLJUC_POSTAVKI); } catch (e) { /* ništa */ }
+  stanje.cfg = null;
+  otvoriPostavljanje();
+});
+
+/* ---------------- dijeljenje iz drugih aplikacija ---------------- */
+
+async function preuzmiDijeljeno() {
+  history.replaceState(null, '', location.pathname);
+  if (!('caches' in window)) return osvjeziPocetnu();
+  const c = await caches.open('dijeljeno');
+  const kljucevi = await c.keys();
+  const datoteke = [];
+  for (const k of kljucevi) {
+    const r = await c.match(k);
+    const blob = await r.blob();
+    const ime = decodeURIComponent(r.headers.get('X-Ime') || 'dokument');
+    datoteke.push(new File([blob], ime, { type: blob.type }));
+    await c.delete(k);
+  }
+  if (datoteke.length) obradiOdabrane(datoteke); else osvjeziPocetnu();
+}
+
+/* ---------------- pokretanje ---------------- */
+
+function pokreni() {
+  $('#tko-cip').textContent = stanje.cfg.ime;
+  $('#tko-cip').hidden = false;
+  if (/[?&]dijeljeno=1/.test(location.search)) preuzmiDijeljeno();
+  else osvjeziPocetnu();
+}
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js').catch(() => { /* aplikacija radi i bez njega */ });
+}
+
+procitajLinkZaPostavljanje();
+stanje.cfg = ucitajCfg();
+if (!stanje.cfg || !stanje.cfg.url || !stanje.cfg.token || !stanje.cfg.ime) otvoriPostavljanje();
+else pokreni();

@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="hr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Računi i dokumenti</title>
+  <meta name="theme-color" content="#1f6f5c">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="traka">
+    <button class="ikona-gumb" id="natrag" aria-label="Natrag" hidden>&#8592;</button>
+    <h1 id="naslov">Računi i dokumenti</h1>
+    <span class="cip" id="tko-cip" hidden></span>
+    <button class="ikona-gumb" id="otvori-postavke" aria-label="Postavke" hidden>&#9881;</button>
+  </header>
+
+  <main>
+    <!-- POSTAVLJANJE -->
+    <section id="ekran-postavljanje" hidden>
+      <div class="kartica">
+        <h2>Povezivanje</h2>
+        <p class="sporedno">Otvori link za postavljanje koji je napravila Google skripta (funkcija <code>linkZaMobitel</code>). Ili upiši podatke ručno:</p>
+        <label>Adresa skripte (završava s /exec)
+          <input id="post-url" type="url" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off">
+        </label>
+        <label>Pristupni kod
+          <input id="post-token" type="text" autocomplete="off">
+        </label>
+        <label>Tvoje ime (piše u tablici tko je slikao)
+          <input id="post-ime" type="text" placeholder="npr. Ana">
+        </label>
+        <button class="glavni" id="post-spremi">Spremi</button>
+      </div>
+    </section>
+
+    <!-- POČETNA -->
+    <section id="ekran-pocetna" hidden>
+      <div id="kredit-traka" class="obavijest" hidden></div>
+      <div class="dva-gumba">
+        <button class="veliki" id="gumb-slikaj"><span class="znak">&#128247;</span>Slikaj</button>
+        <button class="veliki" id="gumb-ucitaj"><span class="znak">&#128196;</span>Učitaj PDF ili slike</button>
+      </div>
+      <div id="cekanje-blok" hidden>
+        <h2>Na čekanju</h2>
+        <ul class="popis" id="cekanje-popis"></ul>
+      </div>
+      <h2>Zadnje spremljeno</h2>
+      <ul class="popis" id="zadnji-popis"><li class="sporedno">Učitavam…</li></ul>
+    </section>
+
+    <!-- STRANICE -->
+    <section id="ekran-stranice" hidden>
+      <p class="sporedno">Dodirni stranicu za obrezivanje, okretanje ili promjenu redoslijeda.</p>
+      <div class="mreza" id="stranice-mreza"></div>
+      <div class="dva-gumba">
+        <button id="str-slikaj">+ Slikaj stranicu</button>
+        <button id="str-galerija">+ Iz galerije</button>
+      </div>
+      <button class="glavni" id="str-gotovo">Gotovo, napravi PDF</button>
+      <button class="tihi" id="str-odustani">Odustani</button>
+    </section>
+
+    <!-- UREĐIVANJE STRANICE -->
+    <section id="ekran-uredi" hidden>
+      <div class="platno-okvir"><canvas id="uredi-platno"></canvas></div>
+      <p class="sporedno sredina">Povuci kutove da obrežeš na rub papira.</p>
+      <div class="alati">
+        <button id="ur-okreni">&#8635; Okreni</button>
+        <button id="ur-filtar">Filtar: Dokument</button>
+        <button id="ur-cijela">Cijela slika</button>
+      </div>
+      <div class="alati">
+        <button id="ur-lijevo">&#8592; Ranije</button>
+        <button id="ur-desno">Kasnije &#8594;</button>
+        <button id="ur-obrisi" class="opasno">Obriši</button>
+      </div>
+      <button class="glavni" id="ur-gotovo">Gotovo</button>
+    </section>
+
+    <!-- RAD -->
+    <section id="ekran-rad" hidden>
+      <div class="rad">
+        <div class="vrtuljak" aria-hidden="true"></div>
+        <p id="rad-tekst">Radim…</p>
+        <p class="sporedno">Ne zatvaraj aplikaciju.</p>
+      </div>
+    </section>
+
+    <!-- PROVJERA -->
+    <section id="ekran-provjera" hidden>
+      <div id="prov-upozorenje" class="obavijest upozorenje" hidden></div>
+      <div class="segment" role="radiogroup" aria-label="Vrsta">
+        <button data-vrsta="racun" class="odabran">Račun</button>
+        <button data-vrsta="dokument">Dokument</button>
+      </div>
+      <label>Naziv datoteke
+        <input id="prov-naziv" type="text" autocomplete="off">
+      </label>
+      <div class="dva">
+        <label>Datum<input id="prov-datum" type="date"></label>
+        <label class="samo-racun">Iznos (€)<input id="prov-iznos" type="text" inputmode="decimal"></label>
+      </div>
+      <div class="dva">
+        <label class="samo-racun">Trgovac<input id="prov-trgovac" type="text" autocomplete="off"></label>
+        <label>Kategorija<select id="prov-kategorija"></select></label>
+      </div>
+      <label><span id="prov-naslov-oznaka">Dio naziva (Razno ili stavka)</span>
+        <input id="prov-naslov" type="text" autocomplete="off">
+      </label>
+      <label>Kratki opis
+        <input id="prov-opis" type="text" autocomplete="off">
+      </label>
+      <div class="samo-racun garancija">
+        <label class="kvacica"><input id="prov-garancija" type="checkbox"> Čuvam za garanciju</label>
+        <label id="prov-garancija-do-okvir">Garancija do<input id="prov-garancija-do" type="date"></label>
+      </div>
+      <details id="prov-stavke-okvir" class="samo-racun">
+        <summary>Stavke s računa</summary>
+        <ul class="popis sitno" id="prov-stavke"></ul>
+      </details>
+      <button class="glavni" id="prov-spremi">Spremi na Drive</button>
+      <div class="dva-gumba">
+        <button class="tihi" id="prov-kasnije">Spremi kasnije</button>
+        <button class="tihi opasno" id="prov-odbaci">Odbaci</button>
+      </div>
+    </section>
+
+    <!-- GOTOVO -->
+    <section id="ekran-gotovo" hidden>
+      <div class="kartica sredina">
+        <div class="kvaka" aria-hidden="true">&#10003;</div>
+        <h2>Spremljeno</h2>
+        <p class="sporedno" id="gotovo-putanja"></p>
+        <p id="gotovo-naziv" class="naziv-datoteke"></p>
+        <a class="gumb" id="gotovo-otvori" target="_blank" rel="noopener">Otvori PDF</a>
+        <button class="glavni" id="gotovo-slikaj">Slikaj sljedeći</button>
+        <button class="tihi" id="gotovo-pocetna">Početna</button>
+      </div>
+    </section>
+
+    <!-- POSTAVKE -->
+    <section id="ekran-postavke" hidden>
+      <div class="kartica">
+        <h2>Kredit za čitanje</h2>
+        <dl class="brojke" id="kredit-brojke"></dl>
+        <label>Dodaj uplatu ($), npr. nakon nadoplate na console.anthropic.com
+          <input id="uplata-iznos" type="text" inputmode="decimal" placeholder="5">
+        </label>
+        <button id="uplata-dodaj">Dodaj uplatu</button>
+      </div>
+      <div class="kartica">
+        <h2>Ovaj mobitel</h2>
+        <label>Tvoje ime<input id="postavke-ime" type="text"></label>
+        <button id="postavke-ime-spremi">Spremi ime</button>
+        <button class="tihi opasno" id="postavke-odspoji">Odspoji ovaj mobitel</button>
+      </div>
+    </section>
+  </main>
+
+  <input type="file" id="ulaz-kamera" accept="image/*" capture="environment" hidden>
+  <input type="file" id="ulaz-datoteke" accept="application/pdf,.pdf,image/*" multiple hidden>
+  <div id="poruka" class="poruka" role="status" hidden></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
